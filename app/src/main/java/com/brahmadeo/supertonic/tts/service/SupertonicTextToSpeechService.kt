@@ -10,6 +10,9 @@ import android.content.Context
 import android.os.Build
 import com.brahmadeo.supertonic.tts.SupertonicTTS
 import com.brahmadeo.supertonic.tts.utils.AssetManager
+import com.brahmadeo.supertonic.tts.utils.PlaybackSpeedUtils
+import com.brahmadeo.supertonic.tts.utils.SpeechTimeStretcher
+import com.brahmadeo.supertonic.tts.utils.TtsDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -243,6 +246,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
     }
 
     private val textNormalizer = com.brahmadeo.supertonic.tts.utils.TextNormalizer()
+    private val diagnostics by lazy { TtsDiagnostics(this) }
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
@@ -253,7 +257,10 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
             }
         }
         val rawText = request.charSequenceText?.toString() ?: return
-        val effectiveSpeed = (request.speechRate / 100.0f).coerceIn(SupertonicTTS.MIN_SPEED, SupertonicTTS.MAX_NEURAL_SPEED)
+        // The model drops words when asked to talk fast. Synthesize at 1.0x, as the in-app player
+        // does, and apply the requested rate to the finished audio.
+        val playbackSpeed = PlaybackSpeedUtils.clampPlaybackSpeed(request.speechRate / 100.0f, 1.0f)
+        val requestId = System.currentTimeMillis()
         callback.start(SupertonicTTS.getAudioSampleRate(), android.media.AudioFormat.ENCODING_PCM_16BIT, 1)
         
         val requestedVoice = request.voiceName
@@ -309,14 +316,19 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
         try {
             val sentences = textNormalizer.splitIntoSentences(rawText, requestedLang)
             var success = true
-            for (sentence in sentences) {
+            for ((index, sentence) in sentences.withIndex()) {
                 if (SupertonicTTS.isCancelled()) { success = false; break }
 
                 val isAdvancedEnabled = prefs.getBoolean("is_advanced_normalization", false)
                 val sibilanceMode = prefs.getInt("sibilance_reduction_mode", 1)
                 val normalizedText = textNormalizer.normalize(sentence, requestedLang, isAdvancedEnabled)
 
-                val audioData = SupertonicTTS.generateAudio(normalizedText, requestedLang, stylePath, effectiveSpeed, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode)
+                val startedAt = System.nanoTime()
+                val modelAudio = SupertonicTTS.generateAudio(normalizedText, requestedLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode)
+                val synthMs = (System.nanoTime() - startedAt) / 1_000_000
+                val sampleRate = SupertonicTTS.getAudioSampleRate()
+                val audioData = modelAudio?.let { SpeechTimeStretcher.stretch(it, sampleRate, playbackSpeed) }
+                val cancelled = SupertonicTTS.isCancelled()
 
                 if (audioData != null && audioData.isNotEmpty()) {
                     var offset = 0
@@ -326,6 +338,37 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                         offset += length
                     }
                 }
+
+                // Written after the audio is handed over, so logging does not delay speech.
+                val modelSeconds = (modelAudio?.size ?: 0) / 2.0 / sampleRate
+                diagnostics.record(
+                    id = "${requestId}_${index.toString().padStart(3, '0')}",
+                    fields = mapOf(
+                        "status" to when {
+                            cancelled -> "cancelled"
+                            modelAudio == null -> "no_audio"
+                            else -> "ok"
+                        },
+                        "request_text" to rawText,
+                        "line" to sentence,
+                        "spoken_text" to normalizedText,
+                        "chars" to normalizedText.length,
+                        "requested_lang" to request.language,
+                        "lang" to requestedLang,
+                        "voice" to voiceFile,
+                        "model" to modelVersion,
+                        "steps" to steps,
+                        "speech_rate" to request.speechRate,
+                        "speed" to playbackSpeed.toDouble(),
+                        "synth_ms" to synthMs,
+                        "audio_s_1x" to modelSeconds,
+                        "audio_s_out" to (audioData?.size ?: 0) / 2.0 / sampleRate,
+                        "rtf_1x" to if (modelSeconds > 0) synthMs / 1000.0 / modelSeconds else null
+                    ),
+                    modelAudio = modelAudio,
+                    outputAudio = audioData,
+                    sampleRate = sampleRate
+                )
             }
             if (success) callback.done() else callback.error()
         } finally {

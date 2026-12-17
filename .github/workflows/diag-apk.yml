@@ -1,0 +1,71 @@
+name: Diagnostic APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+
+      - name: Configure local.properties and PATH
+        run: |
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+          echo "ndk.dir=${{ steps.setup-ndk.outputs.ndk-path }}" >> local.properties
+          echo "${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Rust linker
+        run: |
+          mkdir -p rust/.cargo
+          cat <<EOF > rust/.cargo/config.toml
+          [target.aarch64-linux-android]
+          linker = "aarch64-linux-android34-clang"
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Same signing key every run, so a new build installs over the old one
+      # and keeps the downloaded models.
+      - name: Restore debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: supertonic-diag-keystore-v1
+
+      - name: Create debug signing key if missing
+        run: |
+          mkdir -p ~/.android
+          test -f ~/.android/debug.keystore || keytool -genkeypair -keystore ~/.android/debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Test the speed change
+        run: ./gradlew testDebugUnitTest -PrustTargets=arm64 --tests '*SpeechTimeStretcherTest'
+
+      - name: Build APK
+        run: ./gradlew assembleDebug -PrustTargets=arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supertonic-diag-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

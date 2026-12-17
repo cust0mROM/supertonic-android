@@ -147,6 +147,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Installs next to the normal app, and records system TTS lines for debugging.
+            applicationIdSuffix ".diag"
+            versionNameSuffix "-diag"
+        }
         release {
             minifyEnabled = true
             shrinkResources = true
